@@ -121,6 +121,108 @@ def reasoning_effort_for_model(model: str) -> str | None:
     return 'none' if model.startswith('gpt-5.5') else 'minimal'
 
 
+class JSONObjectOpenAIGenericClient(OpenAIGenericClient):
+    """OpenAI-compatible client fallback for Ollama-style providers.
+
+    Some OpenAI-compatible endpoints accept ``json_schema`` but return the actual
+    answer in provider-specific fields (or an empty content string). Graphiti only
+    consumes ``message.content``, so use the simpler ``json_object`` response mode
+    and inject the Pydantic schema into the prompt for compatibility.
+    """
+
+    @staticmethod
+    def _strip_code_fences(text: str) -> str:
+        """Remove a wrapping Markdown JSON code fence before JSON parsing."""
+        import re
+
+        stripped = text.strip()
+        if stripped.startswith('```'):
+            stripped = re.sub(r'^```[a-zA-Z0-9_-]*[ \t]*\r?\n?', '', stripped)
+            stripped = re.sub(r'\r?\n?```[ \t]*$', '', stripped)
+        return stripped.strip()
+
+    async def _generate_response(
+        self,
+        messages,
+        response_model=None,
+        max_tokens: int | None = None,
+        model_size=None,
+    ):
+        import json
+        import logging
+
+        import openai
+
+        from graphiti_core.llm_client.errors import EmptyResponseError, RateLimitError
+
+        logger = logging.getLogger(__name__)
+        if max_tokens is None:
+            max_tokens = self.max_tokens
+
+        openai_messages = []
+        for message in messages:
+            content = self._clean_input(message.content)
+            if message.role in {'system', 'user'}:
+                openai_messages.append({'role': message.role, 'content': content})
+
+        if response_model is not None:
+            schema = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
+            openai_messages.append(
+                {
+                    'role': 'user',
+                    'content': (
+                        'Return a single valid JSON object matching this JSON Schema. '
+                        'Do not include markdown, comments, prose, or code fences.\n\n'
+                        f'{schema}'
+                    ),
+                }
+            )
+
+        try:
+            response = None
+            for attempt in range(3):
+                try:
+                    response = await self.client.chat.completions.create(
+                        model=self.model or 'gpt-4.1-mini',
+                        messages=openai_messages,
+                        temperature=self.temperature,
+                        max_tokens=max_tokens,
+                        response_format={'type': 'json_object'},
+                    )
+                    break
+                except (
+                    openai.InternalServerError,
+                    openai.APITimeoutError,
+                    openai.APIConnectionError,
+                ) as exc:
+                    if attempt >= 2:
+                        raise
+                    import asyncio
+
+                    logger.warning(
+                        f'Retrying OpenAI-compatible provider after transient error '
+                        f'(attempt {attempt + 1}/3): {exc}'
+                    )
+                    await asyncio.sleep(2 * (attempt + 1))
+            if response is None:
+                raise EmptyResponseError('LLM returned no response')
+            message = response.choices[0].message
+            result = message.content or ''
+            if not result:
+                # Some Ollama Cloud models expose reasoning separately. It is not
+                # ideal for extraction, but it gives a clearer retry signal than an
+                # opaque empty parse.
+                result = getattr(message, 'reasoning', '') or ''
+            if not result:
+                raise EmptyResponseError('LLM returned an empty response')
+            return json.loads(self._strip_code_fences(result))
+        except openai.RateLimitError as exc:
+            raise RateLimitError from exc
+        except Exception as exc:
+            logger.error(f'Error in generating LLM response: {exc}')
+            raise
+
+
 class LLMClientFactory:
     """Factory for creating LLM clients based on configuration."""
 
@@ -163,7 +265,7 @@ class LLMClientFactory:
                 if use_generic_client:
                     # Use OpenAIGenericClient for Ollama and other OpenAI-compatible providers
                     # This uses the standard Chat Completions API instead of Responses API
-                    return OpenAIGenericClient(config=llm_config, max_tokens=config.max_tokens)
+                    return JSONObjectOpenAIGenericClient(config=llm_config, max_tokens=config.max_tokens)
                 else:
                     # Use OpenAIClient for official OpenAI API (supports Responses API).
                     # Reasoning models get a reasoning effort; others must not.
